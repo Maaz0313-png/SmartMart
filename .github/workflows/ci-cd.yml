@@ -8,8 +8,9 @@ on:
 
 jobs:
   test:
+    name: Run Tests, Linters & Coverage
     runs-on: ubuntu-latest
-    
+
     services:
       mysql:
         image: mysql:8.0
@@ -18,13 +19,21 @@ jobs:
           MYSQL_DATABASE: smartmart_test
         ports:
           - 3306:3306
-        options: --health-cmd="mysqladmin ping" --health-interval=10s --health-timeout=5s --health-retries=3
-      
+        options: >-
+          --health-cmd="mysqladmin ping" \
+          --health-interval=10s \
+          --health-timeout=5s \
+          --health-retries=3
+
       redis:
         image: redis:7-alpine
         ports:
           - 6379:6379
-        options: --health-cmd="redis-cli ping" --health-interval=10s --health-timeout=5s --health-retries=3
+        options: >-
+          --health-cmd="redis-cli ping" \
+          --health-interval=10s \
+          --health-timeout=5s \
+          --health-retries=3
 
     strategy:
       matrix:
@@ -32,219 +41,198 @@ jobs:
         node-version: [18, 20]
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: ${{ matrix.php-version }}
-        extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, soap, intl, gd, exif, iconv
-        coverage: xdebug
+      - name: Setup PHP ${{ matrix.php-version }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, bcmath, soap, intl, gd, exif, iconv
+          coverage: xdebug
 
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: ${{ matrix.node-version }}
-        cache: 'npm'
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
 
-    - name: Copy environment file
-      run: cp .env.example .env
+      - name: Copy and configure environment
+        run: |
+          cp .env.example .env
+          sed -i 's/DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env
+          sed -i 's/DB_HOST=.*/DB_HOST=127.0.0.1/' .env
+          sed -i 's/DB_PORT=.*/DB_PORT=3306/' .env
+          sed -i 's/DB_DATABASE=.*/DB_DATABASE=smartmart_test/' .env
+          sed -i 's/DB_USERNAME=.*/DB_USERNAME=root/' .env
+          sed -i 's/DB_PASSWORD=.*/DB_PASSWORD=root/' .env
+          sed -i 's/REDIS_HOST=.*/REDIS_HOST=127.0.0.1/' .env
+          sed -i 's/REDIS_PORT=.*/REDIS_PORT=6379/' .env
+          echo "BCRYPT_ROUNDS=4"    >> .env
+          echo "CACHE_DRIVER=array" >> .env
+          echo "MAIL_MAILER=array"  >> .env
+          echo "QUEUE_CONNECTION=sync" >> .env
+          echo "SESSION_DRIVER=array"  >> .env
 
-    - name: Update environment file for testing
-      run: |
-        sed -i 's/DB_CONNECTION=.*/DB_CONNECTION=mysql/' .env
-        sed -i 's/DB_HOST=.*/DB_HOST=127.0.0.1/' .env
-        sed -i 's/DB_PORT=.*/DB_PORT=3306/' .env
-        sed -i 's/DB_DATABASE=.*/DB_DATABASE=smartmart_test/' .env
-        sed -i 's/DB_USERNAME=.*/DB_USERNAME=root/' .env
-        sed -i 's/DB_PASSWORD=.*/DB_PASSWORD=root/' .env
-        sed -i 's/REDIS_HOST=.*/REDIS_HOST=127.0.0.1/' .env
-        sed -i 's/REDIS_PORT=.*/REDIS_PORT=6379/' .env
-        echo "BCRYPT_ROUNDS=4" >> .env
-        echo "CACHE_DRIVER=array" >> .env
-        echo "MAIL_MAILER=array" >> .env
-        echo "QUEUE_CONNECTION=sync" >> .env
-        echo "SESSION_DRIVER=array" >> .env
+      - name: Cache Composer
+        uses: actions/cache@v3
+        with:
+          path: ~/.cache/composer
+          key: composer-${{ hashFiles('**/composer.lock') }}
 
-    - name: Cache Composer dependencies
-      uses: actions/cache@v3
-      with:
-        path: ~/.composer/cache/files
-        key: dependencies-composer-${{ hashFiles('composer.lock') }}
+      - name: Install Composer dependencies
+        run: composer install --no-progress --prefer-dist --optimize-autoloader
 
-    - name: Install Composer dependencies
-      run: composer install --no-progress --prefer-dist --optimize-autoloader --no-dev
+      - name: Install npm dependencies
+        run: npm ci
 
-    - name: Install npm dependencies
-      run: npm ci
+      - name: Build frontend assets
+        run: npm run build
 
-    - name: Build frontend assets
-      run: npm run build
+      - name: Generate application key
+        run: php artisan key:generate
 
-    - name: Generate application key
-      run: php artisan key:generate
+      - name: Run migrations
+        run: php artisan migrate --force
 
-    - name: Run database migrations
-      run: php artisan migrate --force
+      - name: Seed test data
+        run: php artisan db:seed --class=RolesAndPermissionsSeeder
 
-    - name: Seed database with test data
-      run: php artisan db:seed --class=RolesAndPermissionsSeeder
+      - name: Clear & cache config
+        run: |
+          php artisan config:clear
+          php artisan config:cache
 
-    - name: Clear and cache config
-      run: |
-        php artisan config:clear
-        php artisan config:cache
+      - name: PHP Code Sniffer (PSR12)
+        run: ./vendor/bin/phpcs app/ --standard=PSR12
 
-    - name: Run PHP Code Sniffer
-      run: ./vendor/bin/phpcs app/ --standard=PSR12
+      - name: PHPStan analysis
+        run: ./vendor/bin/phpstan analyse app/ --level=5
 
-    - name: Run PHPStan static analysis
-      run: ./vendor/bin/phpstan analyse app/ --level=5
+      - name: Run PHPUnit tests
+        run: php artisan test --coverage-clover=coverage.xml
 
-    - name: Run PHP unit tests
-      run: php artisan test --coverage-clover=coverage.xml
+      - name: Run Pest tests
+        run: ./vendor/bin/pest --coverage
 
-    - name: Run Pest tests
-      run: ./vendor/bin/pest --coverage
+      - name: Run frontend tests
+        run: npm run test
 
-    - name: Run frontend tests
-      run: npm run test
+      - name: Run frontend lint
+        run: npm run lint
 
-    - name: Run frontend linting
-      run: npm run lint
-
-    - name: Upload coverage reports to Codecov
-      uses: codecov/codecov-action@v3
-      with:
-        file: ./coverage.xml
-        flags: backend
-        name: php-${{ matrix.php-version }}
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./coverage.xml
+          flags: backend
+          name: php-${{ matrix.php-version }}
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   security:
+    name: Security Audits
     runs-on: ubuntu-latest
     needs: test
-
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: 8.2
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: 8.2
 
-    - name: Install Composer dependencies
-      run: composer install --no-progress --prefer-dist --optimize-autoloader
+      - name: Install Composer deps
+        run: composer install --no-progress --prefer-dist --optimize-autoloader
 
-    - name: Run security audit
-      run: composer audit
+      - name: Composer audit
+        run: composer audit
 
-    - name: Run PHP Security Checker
-      run: ./vendor/bin/security-checker security:check composer.lock
+      - name: PHP Security Checker
+        run: ./vendor/bin/security-checker security:check composer.lock
 
-    - name: Run npm security audit
-      run: npm audit --audit-level=high
+      - name: NPM audit
+        run: npm audit --audit-level=high
 
   deploy-staging:
+    name: Deploy to Staging
     runs-on: ubuntu-latest
     needs: [test, security]
     if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
-
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: 8.2
+      - name: Setup PHP & Node
+        uses: shivammathur/setup-php@v2
+        with: php-version: 8.2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with: node-version: 20
 
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: 20
+      - name: Install dependencies
+        run: |
+          composer install --no-dev --optimize-autoloader
+          npm ci
 
-    - name: Install dependencies
-      run: |
-        composer install --no-dev --optimize-autoloader
-        npm ci
+      - name: Build assets
+        run: npm run build
 
-    - name: Build assets
-      run: npm run build
-
-    - name: Deploy to staging
-      run: |
-        echo "Deploying to staging environment..."
-        # Add your staging deployment commands here
-        # Example: rsync, ssh, or deployment service API calls
+      - name: Deploy to staging
+        run: |
+          echo "Deploying to staging environment..."
+          # Add staging deploy commands here
 
   deploy-production:
+    name: Deploy to Production
     runs-on: ubuntu-latest
     needs: [test, security]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-
     environment: production
-
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: 8.2
+      - name: Setup PHP & Node
+        uses: shivammathur/setup-php@v2
+        with: php-version: 8.2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with: node-version: 20
 
-    - name: Setup Node.js
-      uses: actions/setup-node@v4
-      with:
-        node-version: 20
+      - name: Install dependencies
+        run: |
+          composer install --no-dev --optimize-autoloader
+          npm ci
 
-    - name: Install dependencies
-      run: |
-        composer install --no-dev --optimize-autoloader
-        npm ci
+      - name: Build for production
+        run: npm run production
 
-    - name: Build assets
-      run: npm run production
+      - name: Backup database
+        run: |
+          echo "Creating database backup..."
+          # Add backup commands here
 
-    - name: Run database backup
-      run: |
-        echo "Creating database backup before deployment..."
-        # Add backup commands here
+      - name: Deploy to production
+        run: |
+          echo "Deploying to production..."
+          # Add production deploy commands here
 
-    - name: Deploy to production
-      run: |
-        echo "Deploying to production environment..."
-        # Add your production deployment commands here
-
-    - name: Run post-deployment tasks
-      run: |
-        echo "Running post-deployment tasks..."
-        # Add post-deployment commands like:
-        # - Clear caches
-        # - Run migrations
-        # - Restart services
-        # - Warm up caches
+      - name: Post-deployment tasks
+        run: |
+          echo "Running post-deployment tasks..."
+          # e.g. migrate, clear caches, restart services
 
   notify:
+    name: Notify Results
     runs-on: ubuntu-latest
     needs: [test, security, deploy-staging, deploy-production]
     if: always()
-
     steps:
-    - name: Notify deployment status
-      run: |
-        if [ "${{ needs.test.result }}" == "success" ] && [ "${{ needs.security.result }}" == "success" ]; then
-          echo "✅ All tests passed and security checks completed"
-        else
-          echo "❌ Tests failed or security issues found"
-        fi
-        
-        if [ "${{ needs.deploy-staging.result }}" == "success" ]; then
-          echo "🚀 Staging deployment successful"
-        fi
-        
-        if [ "${{ needs.deploy-production.result }}" == "success" ]; then
-          echo "🎉 Production deployment successful"
-        fi
+      - name: Show status
+        run: |
+          echo "Test status: ${{ needs.test.result }}"
+          echo "Security status: ${{ needs.security.result }}"
+          echo "Staging deploy: ${{ needs.deploy-staging.result }}"
+          echo "Prod deploy: ${{ needs.deploy-production.result }}"
